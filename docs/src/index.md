@@ -13,6 +13,8 @@ In particular, we use the following normalization convention:
 ```
 identical to the convention used in the Mathematica package [SpinWeightedSpheroidalHarmonics](https://bhptoolkit.org/SpinWeightedSpheroidalHarmonics/) from the Black Hole Perturbation Toolkit.
 
+For complex spheroidicity the harmonic is normalized with its modulus, $\int_0^{\pi} |{}_{s} S_{\ell m}|^{2} \sin\theta \, d\theta = 1/(2\pi)$, and every method fixes its overall phase by making the overlap with ${}_{s} Y_{\ell m}$ real and positive. Because of the complex conjugate this normalization is not an analytic function of $c$. With `normalization=:analytic` the harmonic uses the square without complex conjugation, and its sign is continued from the spherical harmonic at $c=0$ along the chosen path. This convention is useful for quasinormal-mode residues at complex spheroidicity. Both normalizations use the same eigenvalue.
+
 Additionally, we provide two similar functions
 - `spin_weighted_spherical_harmonic` ${}_{s} Y_{\ell m}(\theta, \phi)$, and
 - `spin_weighted_spherical_eigenvalue`
