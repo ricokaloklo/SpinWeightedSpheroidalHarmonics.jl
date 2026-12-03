@@ -443,7 +443,10 @@ function _shifted_band_lu(band::AbstractMatrix, shift)
             end
         end
         pivot = lu[kv + 1, j]
-        iszero(pivot) && (lu[kv + 1, j] = pivot = eps(real(S)) * max(largest, floatmin(real(S))))
+        if iszero(pivot)
+            scale = max(_symmetric_band_inf_norm(band), one(real(S)))
+            lu[kv + 1, j] = pivot = eps(real(S)) * scale
+        end
         for t in 1:km
             lu[kv + 1 + t, j] /= pivot
         end
@@ -588,7 +591,7 @@ located the same way to measure the gap, which must then be resolvable in the wo
 Return the eigenvalue, the unit eigenvector with the target coefficient positive, and the relative gap.
 =#
 function _refined_real_eigenpair(band::AbstractMatrix{R}, index::Int, seed_value, seed_vector,
-        seed_gap, identified::Bool, s, l, m, c) where {R<:Real}
+        seed_gap, identified::Bool, s, l, m, c; check_gap::Bool=true) where {R<:Real}
     if identified
         value, vector, _ = _rayleigh_quotient_iteration(band, R(seed_value), R.(real.(seed_vector)))
         return value, _sign_normalized(vector, index), R(seed_gap)
@@ -598,15 +601,34 @@ function _refined_real_eigenpair(band::AbstractMatrix{R}, index::Int, seed_value
     scale = max(_symmetric_band_inf_norm(band), floatmin(R))
     neighbours = [_sturm_eigenvalue(band, k, seed_value) for k in (index - 1, index + 1) if 1 <= k <= n]
     gap = minimum((abs(v - value) for v in neighbours); init=R(Inf)) / scale
-    gap >= _eigenvector_gap_tol(R) || error(_unresolvable_eigenvector_message(s, l, m, c, gap))
-    vector = R.(real.(seed_vector))
-    factors = _shifted_band_lu(band, value)
-    for _ in 1:3
-        vector = _shifted_band_solve(factors, vector)
-        vector ./= norm(vector)
+    if gap < _eigenvector_gap_tol(R)
+        check_gap && error(_unresolvable_eigenvector_message(s, l, m, c, gap))
+        return value, nothing, gap
     end
-    value, vector, _ = _rayleigh_quotient_iteration(band, value, vector)
-    return value, _sign_normalized(vector, index), gap
+    factors = _shifted_band_lu(band, value)
+    residual_tol = 16sqrt(R(n)) * eps(R)
+    # A Float64 seed can be orthogonal to this mode, for example when two
+    # numerical neighbours have opposite parity. Require the refined value
+    # to stay near the indexed root, and try coordinate seeds if necessary.
+    for attempt in 0:n
+        vector = if attempt == 0
+            R.(real.(seed_vector))
+        else
+            seed = zeros(R, n)
+            seed[mod1(index + attempt - 1, n)] = one(R)
+            seed
+        end
+        for _ in 1:3
+            vector = _shifted_band_solve(factors, vector)
+            vector ./= norm(vector)
+        end
+        refined, vector, residual = _rayleigh_quotient_iteration(band, value, vector)
+        if residual <= residual_tol && abs(refined - value) <= gap * scale / 4
+            return refined, _sign_normalized(vector, index), gap
+        end
+    end
+    check_gap && error("Could not refine the indexed SWSH eigenvector for (s, l, m) = ($s, $l, $m), c = $c.")
+    return value, nothing, zero(R)
 end
 
 #=

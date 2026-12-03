@@ -238,7 +238,7 @@ function _fill_two_derivatives!(values, first_derivatives, second_derivatives, h
 end
 
 function _two_derivatives_at(harmonic, s, m, lmin, lmax, coefficients, harmonics, normalization, theta, phi)
-    _theta, _phi = _fold_theta_phi(theta, phi)
+    _theta, _phi, orientation = _fold_theta_phi(theta, phi)
     # At the poles the three evaluations take their exact pole values
     _near_pole(_theta) && return _three_calls(harmonic, theta, phi)
     weight = coefficients === nothing ? (l -> 1) :
@@ -246,6 +246,6 @@ function _two_derivatives_at(harmonic, s, m, lmin, lmax, coefficients, harmonics
     value, first_derivative, second_derivative =
         _jacobi_value_and_two_theta_derivatives(weight, s, m, lmin, lmax, _theta, _phi)
     C = Complex{typeof(theta)}
-    return convert(C, value / normalization), convert(C, first_derivative / normalization),
+    return convert(C, value / normalization), convert(C, orientation * first_derivative / normalization),
         convert(C, second_derivative / normalization)
 end

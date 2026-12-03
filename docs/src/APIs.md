@@ -51,20 +51,27 @@ For complex `c` the harmonic is normalized with its modulus,
 phase by making the overlap with ``{}_s Y_{\ell m}`` real and positive. Because of the complex
 conjugate, the normalization constant, and with it the harmonic, is not an analytic function of `c`.
 
-With `normalization=:analytic` the harmonic is instead normalized with
-``\int_0^\pi \left[{}_s S_{\ell m}(\theta, 0)\right]^2 \sin\theta \, d\theta = 1/(2\pi)``, without the
-complex conjugate, as the Mathematica package of the Black Hole Perturbation Toolkit does. The harmonic
-is then the analytic continuation in `c` of the harmonic for real `c`, with its overlap with
-``{}_s Y_{\ell m}`` the continuation of a positive number (no longer real). Use it for quasinormal-mode
-residues and anything else that continues the harmonic to complex ``c = a\omega``:
+With `normalization=:analytic`, the harmonic uses the bilinear normalization
+``2\pi \int_0^\pi \left[{}_s S_{\ell m}(\theta, 0)\right]^2 \sin\theta \, d\theta = 1``.
+The sign starts from the spherical harmonic at `c=0` and is carried along the straight path to
+`c` or the path of a supplied eigenpair. A path around an exceptional point can change the mode
+or its sign. This convention is useful for quasinormal-mode residues at complex ``c = a\omega``.
 
 ```julia
 S = spin_weighted_spheroidal_harmonic(-2, 2, 2, 0.5 - 0.5im; normalization=:analytic)
 S = spin_weighted_spheroidal_harmonic(pair; normalization=:analytic)  # for a continued eigenpair
 ```
 
-The two normalizations agree for real `c`, and the eigenvalue does not depend on the normalization.
-The default stays `normalization=:modulus`.
+For real `c` the normalizations have the same magnitude. The analytic sign follows the path,
+and the modulus phase follows the spherical overlap. Both use the same eigenvalue.
+The default is `normalization=:modulus`. Analytic normalization can take longer to construct
+because it follows the sign along the path. Leaver evaluates the normalization integral at
+intermediate steps.
+
+When evaluating a harmonic, the package wraps `theta` modulo `2π`. If the wrapped angle exceeds
+`π`, evaluation subtracts it from `2π` and shifts `phi` by `π`. Odd
+`theta` derivatives carry the minus sign from that reflection, including in the combined
+value-and-derivative APIs.
 
 ## Functions
 ```@docs

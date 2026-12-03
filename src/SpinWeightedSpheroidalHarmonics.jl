@@ -44,19 +44,6 @@ function _format_normalization(normalization)
     throw(ArgumentError("Does not understand normalization $normalization. Supported values are :modulus and :analytic."))
 end
 
-#=
-The coefficients of a harmonic rescaled to the analytic normalization: since sYlm(theta, 0) is real,
-\int S^2 dΩ (with S(theta, 0), not conj(S) S) is the sum of the squared coefficients, which is made 1.
-Of the two square roots, the one that keeps the overlap with sYlm in the right half-plane is taken,
-continuous with real c, where the coefficients are real and are returned as they are.
-=#
-function _analytically_normalized(coefficients::AbstractVector, s::Int, l::Int, m::Int)
-    all(isreal, coefficients) && return coefficients
-    scale = sqrt(sum(x -> x^2, coefficients))
-    real(coefficients[l - max(abs(s), abs(m)) + 1] / scale) < 0 && (scale = -scale)
-    return coefficients ./ scale
-end
-
 # T is the floating-point type the harmonic was built in; evaluation runs in the wider of T and the
 # type of the angles, at the BigFloat precision the harmonic was built with (0 when T carries it)
 struct SpinWeightedSphericalHarmonicFunction{T<:AbstractFloat}
@@ -202,18 +189,13 @@ the continued fraction is truncated, and `tol` and `max_iter` control its Newton
 `cf_depth=-1` and `tol=-1` pick a suitable value automatically, the latter following the
 floating-point precision of `c`.
 
-Every method fixes the overall phase by making the overlap with ${}_s Y_{lm}$ real and positive, so for
-real and complex `c` alike the methods return the same function. (The eigenpairs returned by
-`continue_angular_mode` and `track_angular_mode` keep the phase of the continuation along the path; a
-harmonic built from one has its phase fixed in the same way.)
-
-The `normalization` argument chooses between two normalizations, which coincide for real `c`:
-- `:modulus` (default): ``\int |S|^2 \, d\Omega = 1``. For complex `c` the normalization constant
-  then involves ``\bar{S}`` and is not an analytic function of `c`, so neither is the harmonic.
-- `:analytic`: ``\int S^2 \, d\Omega = 2\pi \int_0^\pi S(\theta, 0)^2 \sin\theta \, d\theta = 1``,
-  without complex conjugation. The harmonic is then the analytic continuation in `c` of the harmonic
-  for real `c` (the overlap with ${}_s Y_{lm}$ is the continuation of a positive number, no longer
-  real), which is what quasinormal-mode residues, with complex ``c = a\omega``, need.
+The `normalization` argument chooses the normalization and phase:
+- `:modulus` (default): ``\int |S|^2 \, d\Omega = 1``. The spherical overlap fixes the overall phase.
+- `:analytic`: ``2\pi \int_0^\pi S(\theta, 0)^2 \sin\theta \, d\theta = 1``. The sign is anchored to
+  the spherical harmonic at `c=0` and followed along the straight path to `c`, or along the path
+  of a supplied eigenpair. A path around an exceptional point can change the mode or its sign.
+  A seeded Leaver solve (`lambda` or `lambda0`) uses a continued spectral solution to verify the mode
+  and fix its sign.
 The eigenvalue does not depend on the normalization.
 
 Two things limit `"leaver"` in a given floating-point precision, and it raises an error rather
@@ -268,18 +250,25 @@ function _spin_weighted_spheroidal_harmonic(::Type{T}, bits::Int, s::Int, l, m::
         _spectral_backend(backend) == :auto || throw(ArgumentError(
             "backend=$backend selects a spectral-decomposition solver, which method=\"leaver\" does not use."))
         branch = isnothing(branch_n) ? _leaver_branch_index(s, m, l) : branch_n
-        lambda = isnothing(lambda) ? _leaver_eigenvalue(s, l, m, c; branch_n=branch, lambda0=lambda0, cf_depth=cf_depth, tol=tol, max_iter=max_iter) : lambda
+        analytic = normalization_convention == :analytic
+        reference = nothing
+        if lambda === nothing
+            lambda, reference = _leaver_root(s, l, m, c;
+                branch_n=branch, lambda0, cf_depth, tol, max_iter, analytic)
+        end
         leaver_solution = _leaver_angular_solution(s, m, c, lambda; branch_n=branch, nmax=N)
-        normalization = _leaver_normalization_const(leaver_solution, s, l, m;
-            analytic=normalization_convention == :analytic)
+        normalization = analytic ? _leaver_analytic_normalization(leaver_solution, s, l, m, reference) :
+            _leaver_normalization_const(leaver_solution, s, l, m)
         coefficients_params = SpectralDecompositionInputParams(s, l, m, c, length(leaver_solution.coeffs))
         return SpinWeightedSpheroidalHarmonicFunction{T}(coefficients_params, leaver_solution.coeffs, Vector{Union{SpinWeightedSphericalHarmonicFunction, Nothing}}(), normalization, lambda, :leaver, nothing, leaver_solution, bits)
     end
 
     selected_backend = _resolve_spectral_backend(backend, c)
-    if c isa Complex && !iszero(imag(c)) && selected_backend != :dense
+    analytic = normalization_convention == :analytic
+    if c isa Complex && !iszero(imag(c)) && (selected_backend != :dense || analytic)
         pair = continue_angular_mode(
-            s, l, m, c; truncation_order=_complex_truncation_order(s, l, m, N, c))
+            s, l, m, c; backend=selected_backend,
+            truncation_order=_complex_truncation_order(s, l, m, N, c))
         return spin_weighted_spheroidal_harmonic(pair; method, normalization=normalization_convention)
     end
     adaptive_pair = nothing
@@ -295,8 +284,12 @@ function _spin_weighted_spheroidal_harmonic(::Type{T}, bits::Int, s::Int, l, m::
         _spectral_decomposition(c, s, l, m, N; backend=selected_backend)
     end
     N = length(coefficients)
-    if normalization_convention == :analytic
-        coefficients = _analytically_normalized(coefficients, s, l, m)
+    if analytic && !iszero(c)
+        # Keep the real solver's rounding and truncation, and take the sign from its path.
+        pair = continue_angular_mode(s, l, m, real(c); backend=:banded,
+            truncation_order=_complex_truncation_order(s, l, m, N, c))
+        real(dot(pair.coefficients, coefficients) / conj(pair.analytic_scale)) < 0 &&
+            (coefficients = -coefficients)
     end
     coefficients_params = SpectralDecompositionInputParams(s, l, m, c, N)
     normalization = 1 # the coefficients have unit norm, so that \int_{0}^{pi} |S(theta)|^2 sin(theta) d theta = 1/(2pi) (or S^2, with the analytic normalization)
@@ -525,14 +518,14 @@ function _one_pass_at!(values, derivatives, harmonic, s, m, lmin, lmax, coeffici
 end
 
 function _one_pass_at(harmonic, s, m, lmin, lmax, coefficients, harmonics, normalization, theta, phi)
-    _theta, _phi = _fold_theta_phi(theta, phi)
+    _theta, _phi, orientation = _fold_theta_phi(theta, phi)
     # At the poles the two evaluations take their exact pole values
     _near_pole(_theta) && return _two_calls(harmonic, theta, phi)
     weight = coefficients === nothing ? (l -> 1) :
         (l -> (i = l - lmin + 1; harmonics[i] === nothing ? nothing : coefficients[i]))
     value, derivative = _jacobi_value_and_theta_derivative(weight, s, m, lmin, lmax, _theta, _phi)
     C = Complex{typeof(theta)}
-    return convert(C, value / normalization), convert(C, derivative / normalization)
+    return convert(C, value / normalization), convert(C, orientation * derivative / normalization)
 end
 
 @doc raw"""

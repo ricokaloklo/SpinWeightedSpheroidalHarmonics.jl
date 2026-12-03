@@ -46,7 +46,7 @@ end
         @test jacobi(2π - 0.7, 0.4) ≈ direct(0.7, 0.4 + π) rtol=1e-9 atol=1e-12
         @test jacobi(-0.7, 0.4) ≈ direct(0.7, 0.4 + π) rtol=1e-9 atol=1e-12
         @test jacobi(2π - 0.7, 0.4; theta_derivative=1) ≈
-            direct(0.7, 0.4 + π; theta_derivative=1) rtol=1e-9 atol=1e-10
+            -direct(0.7, 0.4 + π; theta_derivative=1) rtol=1e-9 atol=1e-10
         for (s, l, m) in ((-2, 6, 2), (0, 20, 0))
             direct = _theta_integral_abs2(spin_weighted_spherical_harmonic(s, l, m; method="direct"))
             jacobi = _theta_integral_abs2(spin_weighted_spherical_harmonic(s, l, m; method="jacobi"))
@@ -141,9 +141,26 @@ end
         dense = continue_angular_mode(-2, 3, 2, 0.4+0.15im; cache, backend=:dense)
         @test positive.lambda != negative.lambda
         @test length(cache.values) == 3
-        @test continue_angular_mode(-2, 3, 2, 0.4+0.15im; cache) === positive
-        @test continue_angular_mode(
-            -2, 3, 2, 0.4+0.15im; cache, backend=:dense) === dense
+        for (backend, pair) in ((:auto, positive), (:dense, dense))
+            hit = continue_angular_mode(-2, 3, 2, 0.4+0.15im; cache, backend)
+            @test hit.lambda == pair.lambda
+            @test hit.coefficients == pair.coefficients
+            @test hit.coefficients !== pair.coefficients
+        end
+        empty!(positive.coefficients)
+        hit = continue_angular_mode(-2, 3, 2, 0.4+0.15im; cache)
+        expected = copy(hit.coefficients)
+        fill!(hit.coefficients, 0)
+        @test continue_angular_mode(-2, 3, 2, 0.4+0.15im; cache).coefficients == expected
+
+        cache = AngularCache()
+        p = continue_angular_mode(-2, 2, 2, 1//3; cache, precision=192)
+        q = continue_angular_mode(-2, 2, 2, 1//3; cache, precision=192)
+        @test p.coefficients == q.coefficients
+        @test length(cache.values) == 1
+        continue_angular_mode(-2, 2, 2, 1//3; cache, precision=128)
+        continue_angular_mode(-2, 2, 2, 1//3; cache, precision=192, max_step=1//4)
+        @test length(cache.values) == 3
 
         result = track_angular_mode(-2, 2, 2, [0.0, 0.15, 0.15+0.1im, 0.1im, 0.0])
         @test result.status == :closed
@@ -158,6 +175,48 @@ end
         @test harmonic(1.1, 0.3) ≈ observables.value
         @test harmonic(1.1, 0.3; theta_derivative=1) ≈ observables.first_derivative
         @test harmonic(1.1, 0.3; theta_derivative=2) ≈ observables.second_derivative
+    end
+
+    @testset "BigFloat waypoints and banded continuation" begin
+        setprecision(BigFloat, 192) do
+            c = BigFloat(1) / 3
+            path = [zero(c), c, nextfloat(c), nextfloat(c)]
+            result = track_angular_mode(-2, 2, 2, path)
+            @test getfield.(result.states, :c) == path
+            @test result.states[end].lambda ≈ continue_angular_mode(-2, 2, 2, last(path)).lambda
+
+            result = track_angular_mode(-2, 2, 2, [0, -20]; backend=:banded, precision=192)
+            expected = spin_weighted_spheroidal_eigenvalue(-2, 2, 2, -20; precision=192)
+            @test result.states[end].lambda ≈ expected rtol=big"1e-50"
+        end
+    end
+
+    @testset "Monodromy on a loop below Float64 resolution" begin
+        setprecision(BigFloat, 192) do
+            # The discriminant of the two-mode truncation factors into
+            # (M11 - M22 ± 2im*M12). Locate one of its simple roots.
+            matrices = angular_spectral_matrix_coefficients(BigFloat, -2, 2, 2)
+            d(M) = M[1, 1] - M[2, 2] + 2im * M[1, 2]
+            constant, linear, quadratic = map(d, matrices)
+            discriminant = sqrt(linear^2 - 4quadratic * constant)
+            roots = ((-linear + discriminant) / (2quadratic), (-linear - discriminant) / (2quadratic))
+            z = roots[argmin(abs.(roots .- (2.25im)))]
+            r = BigFloat(2)^-58
+            loop = [z + r, z + im*r, z - r, z - im*r, z + r]
+            @test length(unique(ComplexF64.(loop))) < length(unique(loop))
+
+            options = (; truncation_order=1, max_step=0.25, min_step=big"1e-45")
+            once = track_angular_mode(-2, 2, 2, [loop; zero(z)]; options...)
+            @test once.status == :monodromy_failed
+            @test once.states[end].lambda ≈ 10
+
+            twice = track_angular_mode(-2, 2, 2, [loop; loop[2:end]; zero(z)]; options...)
+            @test twice.status == :closed
+            @test twice.states[end].lambda ≈ 4
+            h0 = spin_weighted_spheroidal_harmonic(first(twice.states); normalization=:analytic)
+            h1 = spin_weighted_spheroidal_harmonic(last(twice.states); normalization=:analytic)
+            @test h1(1.1, 0) ≈ -h0(1.1, 0)
+        end
     end
 
     @testset "Lateral paths and mirror symmetry" begin
@@ -463,6 +522,28 @@ end
     end
 end
 
+@testset "Theta derivatives of the folded value" begin
+    hs = map(method -> spin_weighted_spheroidal_harmonic(0, 2, -1, 0.4; method),
+        (:direct, :jacobi, :chebyshev, :leaver))
+    angles = [-0.5, 4.0, 2π + 0.3]
+    for h in (spin_weighted_spherical_harmonic(0, 1, 0), hs...)
+        values, firsts, seconds = value_and_theta_derivatives(h, angles, 0.7)
+        @test value_and_theta_derivatives!(similar(values), similar(firsts), similar(seconds), h, angles, 0.7) ==
+            (values, firsts, seconds)
+        for (i, θ) in enumerate(angles)
+            δ = 1e-4
+            left, right = h(θ - δ, 0.7), h(θ + δ, 0.7)
+            value, first = value_and_theta_derivative(h, θ, 0.7)
+            @test value ≈ values[i] atol=1e-12
+            @test h(θ, 0.7; theta_derivative=1) ≈ (right - left) / (2δ) atol=2e-8
+            @test first ≈ firsts[i] atol=1e-12
+            @test first ≈ h(θ, 0.7; theta_derivative=1) atol=1e-12
+            @test seconds[i] ≈ (right - 2values[i] + left) / δ^2 atol=2e-7
+            @test seconds[i] ≈ h(θ, 0.7; theta_derivative=2) atol=1e-12
+        end
+    end
+end
+
 @testset "Jacobi evaluation near the poles" begin
     # A negative Jacobi parameter puts a factor (1 - cos θ)^k or (1 + cos θ)^k into the polynomial,
     # which cos θ cannot resolve near the pole: it is taken out exactly in terms of sin(θ/2), cos(θ/2)
@@ -598,6 +679,39 @@ end
         @test mismatch(:analytic) <= 1e-7
         @test mismatch(:modulus) >= 1e-2
     end
+
+    # The spherical overlap crosses the imaginary axis on this regular branch.
+    cs = (8.30748658, 8.30748678) .* cis(0.1)
+    path = track_angular_mode(-2, 3, 2, collect(cs))
+    harmonics = map(cs) do c
+        pair = only(filter(state -> state.c == c, path.states))
+        tracked = spin_weighted_spheroidal_harmonic(pair; normalization=:analytic)
+        @test sum(z -> z^2, tracked.coeffs) ≈ 1 atol=1e-13
+        for method in (:jacobi, :chebyshev)
+            endpoint = spin_weighted_spheroidal_harmonic(-2, 3, 2, c; method, normalization=:analytic)
+            @test endpoint(1.1, 0) ≈ tracked(1.1, 0) atol=1e-11
+        end
+        tracked
+    end
+    @test abs(harmonics[1](1.1, 0) - harmonics[2](1.1, 0)) < 1e-7
+
+    # Leaver's march needs wider arithmetic at this spheroidicity.
+    for c in cs
+        spectral = spin_weighted_spheroidal_harmonic(-2, 3, 2, c; precision=128, normalization=:analytic)
+        leaver = spin_weighted_spheroidal_harmonic(-2, 3, 2, c;
+            method=:leaver, precision=128, normalization=:analytic)
+        @test leaver(1.1, 0) ≈ spectral(1.1, 0) atol=1e-22
+    end
+
+    c = 0.5 - 0.5im
+    reference = spin_weighted_spheroidal_harmonic(-2, 2, 2, c; normalization=:analytic)
+    for seed in ((; lambda=reference.lambda), (; lambda0=reference.lambda))
+        leaver = spin_weighted_spheroidal_harmonic(-2, 2, 2, c; method=:leaver, normalization=:analytic, seed...)
+        @test leaver(1.1, 0.4) ≈ reference(1.1, 0.4) rtol=1e-11
+    end
+    wrong_mode = spin_weighted_spheroidal_eigenvalue(-2, 3, 2, c; method=:leaver)
+    @test_throws ErrorException spin_weighted_spheroidal_harmonic(-2, 2, 2, c;
+        method=:leaver, normalization=:analytic, lambda=wrong_mode)
 
     @test_throws ArgumentError spin_weighted_spheroidal_harmonic(-2, 2, 2, 0.5 - 0.5im; normalization=:bhpt)
 end

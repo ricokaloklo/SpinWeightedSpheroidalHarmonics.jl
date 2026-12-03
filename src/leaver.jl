@@ -207,13 +207,16 @@ const _LEAVER_PROFILE_THETA = range(0.02, π - 0.02, length=48)
 # `where` is the c at which the solve failed, which during the march in c can differ from the target c
 _leaver_nonconvergence_message(s, l, m, c, n; where=c) = "Leaver continued-fraction solve did not converge for (s, l, m) = ($s, $l, $m), c = $where, branch n = $n. Try again with c in a wider floating-point precision, e.g. big($c)."
 
-# The eigenfunction for λ, sampled on a θ grid (weighted by sqrt(sin θ)) and scaled to unit norm,
-# so that the modes found at two nearby c can be compared
-function _leaver_mode_profile(s::Int, m::Int, c, λ, n::Int)
+# Compare nearby modes on a grid with the angular measure sin(θ) dθ.
+_leaver_profile(f) = [f(θ) * sqrt(sin(θ)) for θ in _LEAVER_PROFILE_THETA]
+
+function _leaver_mode_profile(s::Int, m::Int, c, λ, n::Int, analytic::Bool)
     coeffs = _leaver_converged_series_coefficients(s, m, c, λ, n)
     sol = LeaverAngularSolution(c, λ, n, abs(m - s), abs(m + s), coeffs)
-    values = [_leaver_raw_theta_value(sol, θ) * sqrt(sin(θ)) for θ in _LEAVER_PROFILE_THETA]
-    return values ./ sqrt(sum(abs2, values))
+    values = _leaver_profile(θ -> _leaver_raw_theta_value(sol, θ))
+    magnitude = norm(values)
+    scale = analytic ? _leaver_bilinear_scale(sol) / magnitude : nothing
+    return values ./ magnitude, scale
 end
 
 #=
@@ -226,24 +229,35 @@ little, while a neighbouring mode is a different function (for real c, an orthog
 A step that fails either check is halved, and steps grow back once the march is past the
 difficulty. Where the neighbour is so close that only tiny steps would stay on the mode,
 the march gives up rather than grinding on: both the smallest step and the total number of
-solves are limited. Return the eigenvalue and the mismatch function (the residual in λ) at the target c.
+solves are limited. Return the eigenvalue, its mismatch function at the target c, and, for
+analytic normalization, the final sampled profile and its transported scale.
 =#
-function _leaver_march(s::Int, l, m::Int, c, n::Int, λ0; depth, tolerance, max_iter, fd_eps)
+function _leaver_march(s::Int, l, m::Int, c, n::Int, λ0; depth, tolerance, max_iter, fd_eps, analytic)
     nominal = iszero(c) ? 1.0 : min(1.0, _LEAVER_CONTINUATION_STEP / Float64(abs(c)))
     smallest_step = nominal / 2^_LEAVER_MAX_HALVINGS
     budget = _LEAVER_MARCH_BUDGET * ceil(Int, 1 / nominal) + 100
     t_previous, λ_previous = 0.0, λ0
     t, λ = 0.0, λ0
-    profile = _leaver_mode_profile(s, m, zero(c), λ0, n)
+    profile, scale = _leaver_mode_profile(s, m, zero(c), λ0, n, analytic)
+    if analytic
+        T = real(typeof(c))
+        spherical = spin_weighted_spherical_harmonic(s, Int(l), m; precision=_precision_keyword(_precision_bits(T)))
+        anchor = _leaver_profile(θ -> spherical(θ, zero(T)))
+        scale = _continued_normalization_scale(scale, one(scale), dot(anchor, profile))
+        iszero(scale) && error("Could not establish the analytic sign of the Leaver solution at c = 0.")
+    end
     step = nominal
     solves = 0
     failure = :none
     mismatch = x -> _leaver_mismatch(x, s, m, zero(c), n; depth=depth)
-    give_up() = failure == :newton ? error(_leaver_nonconvergence_message(s, l, m, c, n; where=c * t)) :
+    function give_up()
+        failure == :newton && error(_leaver_nonconvergence_message(s, l, m, c, n; where=c * t))
+        failure == :analytic_sign && error("Could not continue the analytic sign of the Leaver solution past c = $(c * t).")
         error("Leaver's continued fraction cannot follow the mode (s, l, m) = ($s, $l, $m) " *
             "past c = $(c * t): it becomes nearly degenerate with a neighbouring mode, and the " *
             "solve keeps converging onto that mode. Seed it with the spectral eigenvalue instead, " *
             "lambda0 = spin_weighted_spheroidal_eigenvalue($s, $l, $m, $(isreal(c) ? Float64(real(c)) : ComplexF64(c))).")
+    end
     while t < 1
         solves += 1
         solves > budget && give_up()
@@ -253,30 +267,46 @@ function _leaver_march(s::Int, l, m::Int, c, n::Int, λ0; depth, tolerance, max_
         guess = t == t_previous ? λ : λ + (λ - λ_previous) * ((t_next - t) / (t - t_previous))
         f = x -> _leaver_mismatch(x, s, m, c_next, n; depth=depth)
         λ_next, converged = _leaver_newton(f, guess; tol=tolerance, max_iter=max_iter, fd_eps=fd_eps)
-        next_profile = nothing
+        candidate = nothing
         if !converged
             failure = :newton
         else
-            next_profile = try
-                _leaver_mode_profile(s, m, c_next, λ_next, n)
-            catch
+            candidate = try
+                _leaver_mode_profile(s, m, c_next, λ_next, n, analytic)
+            catch err
+                err isa ErrorException || rethrow()
                 nothing # λ_next is not an eigenvalue that gives a normalizable solution
             end
-            if next_profile === nothing || abs(sum(conj.(profile) .* next_profile)) < _LEAVER_MIN_OVERLAP
+            if candidate === nothing
                 failure = :mode
-                next_profile = nothing
+            else
+                next_profile, next_scale = candidate
+                overlap = dot(profile, next_profile)
+                if abs(overlap) < _LEAVER_MIN_OVERLAP
+                    failure = :mode
+                    candidate = nothing
+                elseif analytic
+                    next_scale = _continued_normalization_scale(next_scale, scale, overlap)
+                    if iszero(next_scale)
+                        failure = :analytic_sign
+                        candidate = nothing
+                    else
+                        candidate = (next_profile, next_scale)
+                    end
+                end
             end
         end
-        if next_profile !== nothing
+        if candidate !== nothing
             t_previous, λ_previous = t, λ
-            t, λ, profile, mismatch = t_next, λ_next, next_profile, f
+            t, λ, mismatch = t_next, λ_next, f
+            profile, scale = candidate
             step = min(2step, nominal)
         else
             step /= 2
             step < smallest_step && give_up()
         end
     end
-    return λ, mismatch
+    return λ, mismatch, analytic ? (profile, scale) : nothing
 end
 
 @doc raw"""
@@ -284,12 +314,15 @@ end
 
 Compute the spin-weighted spheroidal eigenvalue λ with Leaver's continued fraction.
 """
-function _leaver_eigenvalue(s::Int, l, m::Int, c;
+_leaver_eigenvalue(s::Int, l, m::Int, c; kwargs...) = first(_leaver_root(s, l, m, c; kwargs...))
+
+function _leaver_root(s::Int, l, m::Int, c;
     branch_n::Union{Nothing,Int}=nothing,
     lambda0=nothing,
     cf_depth::Int=-1,
     tol=-1,
-    max_iter::Int=80)
+    max_iter::Int=80,
+    analytic::Bool=false)
 
     n = isnothing(branch_n) ? _leaver_branch_index(s, m, l) : branch_n
     n < 0 && error("Branch index n=$n is invalid. Choose branch_n >= 0.")
@@ -310,9 +343,10 @@ function _leaver_eigenvalue(s::Int, l, m::Int, c;
     0 (where l(l+1) - s(s+1) is exact for integer l) to its target value.
     =#
     T = real(typeof(float(c)))
+    reference = nothing
     if isnothing(lambda0)
-        λ, mismatch = _leaver_march(s, l, m, c, n, T(l * (l + 1) - s * (s + 1));
-            depth=depth, tolerance=tolerance, max_iter=max_iter, fd_eps=fd_eps)
+        λ, mismatch, reference = _leaver_march(s, l, m, c, n, T(l * (l + 1) - s * (s + 1));
+            depth=depth, tolerance=tolerance, max_iter=max_iter, fd_eps=fd_eps, analytic)
     else
         mismatch = x -> _leaver_mismatch(x, s, m, c, n; depth=depth)
         λ, converged = _leaver_newton(mismatch, lambda0; tol=tolerance, max_iter=max_iter, fd_eps=fd_eps)
@@ -321,7 +355,7 @@ function _leaver_eigenvalue(s::Int, l, m::Int, c;
 
     uncertainty = _leaver_root_uncertainty(mismatch, λ, working_eps)
     uncertainty > _leaver_max_uncertainty(T) * (1 + abs(λ)) && error("Roundoff in the continued fraction only locates the eigenvalue for (s, l, m) = ($s, $l, $m), c = $c, branch n = $n to within $uncertainty. Try again with c in a wider floating-point precision, e.g. big($c).")
-    return λ
+    return λ, reference
 end
 
 #=
@@ -513,32 +547,13 @@ function _leaver_chebyshev_fit(f, ::Type{T}, floor; n_start::Int=64, n_max::Int=
 end
 
 @doc raw"""
-    _leaver_normalization_const(sol::LeaverAngularSolution, s::Int, l, m::Int; analytic=false)
+    _leaver_normalization_const(sol::LeaverAngularSolution, s::Int, l, m::Int)
 
-Compute the complex constant `K` such that `S = S_raw / K` follows the same
-convention as the spectral decomposition, namely
-``\int_0^\pi |S(\theta, \phi)|^2 \sin\theta \, d\theta = 1/(2\pi)`` with the
-overlap ``\langle {}_s Y_{lm} | S \rangle`` real and positive.
-
-The phase can only be fixed this way when `l` is an integer; for a continued
-(non-integer) `l` there is no spherical harmonic to project onto and we instead
-keep the natural Leaver convention `a_0 = 1`.
-
-With `analytic=true` and complex `c`, `K` instead makes
-``\int_0^\pi S(\theta, 0)^2 \sin\theta \, d\theta = 1/(2\pi)``, the square root taken
-so that the overlap with ``{}_s Y_{lm}`` lies in the right half-plane (for real `c` the two agree).
+Compute the modulus normalization constant with the phase fixed by the spherical overlap.
 """
-function _leaver_normalization_const(sol::LeaverAngularSolution, s::Int, l, m::Int; analytic::Bool=false)
+function _leaver_normalization_const(sol::LeaverAngularSolution, s::Int, l, m::Int)
     T = _leaver_real_type(sol)
     floor = _leaver_series_accuracy(sol)
-    if analytic && !isreal(sol.c) && l isa Integer
-        squared_integral = sum(_leaver_chebyshev_fit(theta -> _leaver_raw_theta_value(sol, theta)^2 * sin(theta), T, floor))
-        scale = sqrt(2T(π) * squared_integral)
-        # sYlm(theta, 0) is real, so the overlap needs no conjugation either
-        spherical = spin_weighted_spherical_harmonic(s, Int(l), m; precision=_precision_keyword(_precision_bits(T)))
-        overlap = sum(_leaver_chebyshev_fit(theta -> real(spherical(theta, zero(T))) * _leaver_raw_theta_value(sol, theta) * sin(theta), T, floor))
-        return real(overlap / scale) < 0 ? -scale : scale
-    end
     theta_integral = sum(_leaver_chebyshev_fit(theta -> abs2(_leaver_raw_theta_value(sol, theta)) * sin(theta), T, floor))
     theta_integral <= 0 && error("Could not normalize the Leaver spheroidal harmonic: the norm is non-positive.")
     magnitude = sqrt(2T(π) * theta_integral)
@@ -553,6 +568,45 @@ function _leaver_normalization_const(sol::LeaverAngularSolution, s::Int, l, m::I
         end
     end
     return magnitude
+end
+
+function _leaver_bilinear_scale(sol::LeaverAngularSolution)
+    T = _leaver_real_type(sol)
+    floor = _leaver_series_accuracy(sol)
+    integral = sum(_leaver_chebyshev_fit(θ -> _leaver_raw_theta_value(sol, θ)^2 * sin(θ), T, floor))
+    return sqrt(2T(π) * integral)
+end
+
+# A seeded solve skips the march. Verify the endpoint mode against a continued
+# spectral solution before using its sign as the reference.
+function _leaver_seeded_analytic_reference(sol, s, l, m)
+    T = _leaver_real_type(sol)
+    pair = try
+        continue_angular_mode(s, Int(l), m, sol.c; backend=isreal(sol.c) ? :banded : :auto)
+    catch err
+        (err isa AngularContinuationError || err isa ErrorException) || rethrow()
+        error("Could not establish an analytic phase reference for the seeded Leaver solution: $(sprint(showerror, err))")
+    end
+    abs(pair.lambda - sol.lambda) <= _tol(T, 1e-10) * max(one(T), abs(pair.lambda)) ||
+        error("The seeded Leaver eigenvalue does not match the continued mode for analytic normalization.")
+    harmonic = spin_weighted_spheroidal_harmonic(pair; normalization=:analytic)
+    values = _leaver_profile(θ -> harmonic(θ, zero(T)))
+    return values ./ norm(values), one(Complex{T})
+end
+
+function _leaver_analytic_normalization(sol, s, l, m, reference)
+    previous_profile, previous_scale =
+        reference === nothing ? _leaver_seeded_analytic_reference(sol, s, l, m) : reference
+    profile = _leaver_profile(θ -> _leaver_raw_theta_value(sol, θ))
+    overlap = dot(previous_profile, profile) / norm(profile)
+    abs(overlap) >= _LEAVER_MIN_OVERLAP ||
+        error("The Leaver eigenfunction does not match the reference mode for analytic normalization.")
+    # On the real axis use the same quadrature and rounding as the modulus convention.
+    scale = isreal(sol.c) && isreal(sol.lambda) ?
+        _leaver_normalization_const(sol, s, l, m) : _leaver_bilinear_scale(sol)
+    signed_scale = _continued_normalization_scale(scale, previous_scale, overlap)
+    iszero(signed_scale) && error("Could not establish the analytic sign of the Leaver solution at c = $(sol.c).")
+    return signed_scale
 end
 
 #=
@@ -599,9 +653,9 @@ function _nth_derivative_spheroidal_harmonic_leaver(sol::LeaverAngularSolution, 
     theta_derivative < 0 && error("theta_derivative must be non-negative")
     phi_derivative < 0 && error("phi_derivative must be non-negative")
 
-    _theta, _phi = _fold_theta_phi(theta, phi)
+    _theta, _phi, orientation = _fold_theta_phi(theta, phi)
 
     S_deriv = theta_derivative == 0 ? _leaver_raw_theta_value(sol, _theta) :
         _leaver_theta_derivative(sol, _theta, theta_derivative)
-    return S_deriv * cis(m * _phi) * (m * 1im)^phi_derivative
+    return orientation^theta_derivative * S_deriv * cis(m * _phi) * (m * 1im)^phi_derivative
 end

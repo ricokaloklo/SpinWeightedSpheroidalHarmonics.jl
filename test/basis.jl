@@ -92,3 +92,30 @@ end
     @test_throws ArgumentError spin_weighted_spheroidal_basis(-2, 2, 3.0; lmax=1)
     @test_throws ArgumentError spin_weighted_spheroidal_eigenvalue(small, 1)
 end
+
+
+@testset "A basis uses its own precision" begin
+    basis = spin_weighted_spheroidal_basis(-2, 2, 3; lmax=6, precision=192)
+    build(bits) = setprecision(() -> spin_weighted_spheroidal_harmonic(basis, 4), BigFloat, bits)
+    low, high = build(64), build(192)
+    @test low(0.7, 0.2) == high(0.7, 0.2)
+    @test count(!isnothing, low.spherical_harmonics_l) == count(!isnothing, high.spherical_harmonics_l)
+
+    setprecision(BigFloat, 192) do
+        near = spin_weighted_spheroidal_basis(-2, 2, -25; lmax=6, precision=192)
+        harmonic = spin_weighted_spheroidal_harmonic(near, 4)
+        expected = spin_weighted_spheroidal_harmonic(-2, 4, 2, -25; precision=192)
+        @test spin_weighted_spheroidal_eigenvalue(near, 4) ≈ expected.lambda rtol=big"1e-50"
+        @test harmonic(0.7, 0.2) ≈ expected(0.7, 0.2) atol=big"1e-35"
+
+        # The two lowest modes are almost degenerate and have opposite parity.
+        scalar = spin_weighted_spheroidal_basis(0, 0, 20; lmax=3, precision=192)
+        for l in 0:1
+            λ = spin_weighted_spheroidal_eigenvalue(0, l, 0, 20; precision=192)
+            @test spin_weighted_spheroidal_eigenvalue(scalar, l) ≈ λ rtol=big"1e-50"
+            Y = spin_weighted_spheroidal_harmonic(scalar, l)
+            θ = BigFloat(2) / 3
+            @test Y(θ, 0) ≈ (-1)^l * Y(BigFloat(π) - θ, 0) rtol=big"1e-50"
+        end
+    end
+end

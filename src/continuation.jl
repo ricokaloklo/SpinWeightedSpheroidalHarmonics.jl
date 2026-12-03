@@ -20,18 +20,6 @@ const SWSH_DEFAULT_OVERLAP_MARGIN_MIN = 1.0e-8
 const SWSH_DEFAULT_RESIDUAL_TOL = 5.0e-12
 const SWSH_DEFAULT_EP_CONDITION_LIMIT = 1.0e8
 
-struct AngularCacheKey{T<:AbstractFloat}
-    s::Int
-    l::Int
-    m::Int
-    c::Complex{T}
-    sheet_id::Symbol
-    precision_bits::Int
-    truncation_order::Int
-    backend::Symbol
-    options::NamedTuple # the continuation keywords, which the continued mode also depends on
-end
-
 @doc raw"""
     AngularEigenpair{T}
 
@@ -44,7 +32,8 @@ the spherical-harmonic `coefficients` (unit norm, in the phase of the continuati
 and `matrix_size`. The others describe how the state was obtained: `residual` (relative residual of
 the eigen-equation), `previous_overlap` and `overlap_margin` (with the previous step, and how much
 larger than the runner-up's), `spectral_gap` (relative distance to the nearest other eigenvalue),
-`eigenvector_condition`, `sheet_id`, `truncation_order`, `precision_bits` (the significand bits of
+`eigenvector_condition`, `analytic_scale` (divide the coefficients by it for the bilinear
+normalization and sign along the path), `sheet_id`, `truncation_order`, `precision_bits` (the significand bits of
 `T`) and `status`, how the state was obtained: `:spherical_anchor` (`c = 0`), `:predictor_corrected`
 (Newton step), `:continued` (dense eigendecomposition), `:banded`, `:precision_tracked` (a step taken
 in the working precision where Float64 cannot resolve the mode) or `:near_collision` (accepted, but
@@ -96,6 +85,18 @@ struct AngularEigenpair{T<:AbstractFloat}
     eigenvector_condition::T
     phase_factor::Complex{T}
     status::Symbol
+    analytic_scale::Complex{T}
+end
+
+# Eigenpairs constructed by callers with the original signature have no path for the analytic sign.
+AngularEigenpair(args::Vararg{Any,19}) = AngularEigenpair(args..., zero(typeof(args[4])))
+AngularEigenpair{T}(args::Vararg{Any,19}) where {T} = AngularEigenpair{T}(args..., zero(Complex{T}))
+
+function _copy_angular_pair(p::AngularEigenpair)
+    return AngularEigenpair(p.s, p.l, p.m, p.c, p.sheet_id, p.angular_sep, p.lambda,
+        copy(p.coefficients), p.matrix_size, p.truncation_order, p.precision_bits, p.normalization,
+        p.residual, p.previous_overlap, p.overlap_margin, p.spectral_gap, p.eigenvector_condition,
+        p.phase_factor, p.status, p.analytic_scale)
 end
 
 """
@@ -147,8 +148,8 @@ end
     AngularCache(; max_entries=4096)
 
 A thread-safe cache of continued modes, used by `continue_angular_mode`. When it holds
-`max_entries` results, the oldest one is dropped. `DEFAULT_ANGULAR_CACHE` is the cache used by
-default.
+`max_entries` results, the oldest one is dropped. Returned eigenpairs own their coefficient vectors. Concurrent misses
+can solve the same mode independently. `DEFAULT_ANGULAR_CACHE` is the cache used by default.
 """
 mutable struct AngularCache
     values::Dict{Any,Any}
@@ -184,17 +185,17 @@ function _angular_cache_get(cache::AngularCache, key)
 end
 
 function _angular_cache_put!(cache::AngularCache, key, value)
-    lock(cache.lock) do
-        if !haskey(cache.values, key)
-            push!(cache.insertion_order, key)
-        end
+    return lock(cache.lock) do
+        existing = get(cache.values, key, nothing)
+        existing === nothing || return existing
+        push!(cache.insertion_order, key)
         cache.values[key] = value
         while length(cache.insertion_order) > cache.max_entries
             oldest = popfirst!(cache.insertion_order)
             delete!(cache.values, oldest)
         end
+        return value
     end
-    return value
 end
 
 @inline function _angular_matrix_size(
@@ -249,24 +250,39 @@ function _relative_spectral_gap(values, index::Int, matrix_norm)
 end
 
 function _spherical_angular_pair(
+    ::Type{T},
     s::Int,
     l::Int,
     m::Int,
     matrix_size::Int,
     truncation_order::Int,
     sheet_id::Symbol,
-)
+) where {T}
     index = _ell_index_in_matrix(s, l, m, matrix_size)
-    coefficients = zeros(ComplexF64, matrix_size)
-    coefficients[index] = 1.0 + 0.0im
-    value = ComplexF64(eigenvalue_Schwarzschild(s, l))
+    coefficients = zeros(Complex{T}, matrix_size)
+    coefficients[index] = one(T)
+    value = Complex{T}(eigenvalue_Schwarzschild(s, l))
     return AngularEigenpair(
-        s, l, m, 0.0 + 0.0im, sheet_id, value, value,
-        coefficients, matrix_size, truncation_order, 53,
-        :parallel_transport, 0.0, 1.0, 1.0, Inf, 1.0,
-        1.0 + 0.0im,
-        :spherical_anchor)
+        s, l, m, zero(Complex{T}), sheet_id, value, value,
+        coefficients, matrix_size, truncation_order, precision(T),
+        :parallel_transport, zero(T), one(T), one(T), T(Inf), one(T),
+        one(Complex{T}), :spherical_anchor, one(Complex{T}))
 end
+
+# The sign of the square root that makes the normalized vectors closest.
+# A zero result requests a smaller step: the two signs are too similar in distance.
+function _continued_normalization_scale(scale, previous_scale, overlap)
+    alignment = overlap * previous_scale * conj(scale)
+    magnitude = abs(alignment)
+    if !isfinite(magnitude) || iszero(magnitude) || abs(real(alignment)) < magnitude / 2
+        return zero(scale)
+    end
+    return real(alignment) < 0 ? -scale : scale
+end
+
+# The continuation has already aligned the coefficient vectors to positive Hermitian overlap.
+_angular_analytic_scale(coefficients, previous_scale) =
+    _continued_normalization_scale(sqrt(transpose(coefficients) * coefficients), previous_scale, 1)
 
 # For a complex-symmetric matrix the left eigenvector is the transpose of the right one, so 1/|vᵀv|
 # (unit v) is the condition number of the eigenvalue: 1 for a real eigenvector, and unbounded at an
@@ -317,7 +333,8 @@ function _angular_candidate(
         previous.s, previous.l, previous.m, c, previous.sheet_id,
         angular_sep, lambda, coefficients, previous.matrix_size,
         previous.truncation_order, 53, :parallel_transport,
-        residual, overlap, margin, gap, condition, phase, status)
+        residual, overlap, margin, gap, condition, phase, status,
+        _angular_analytic_scale(coefficients, previous.analytic_scale))
 end
 
 function _angular_predictor(
@@ -346,7 +363,7 @@ end
 
 function _bordered_jacobian(matrix, value, coefficients, reference)
     size = length(coefficients)
-    jacobian = zeros(ComplexF64, size + 1, size + 1)
+    jacobian = zeros(eltype(matrix), size + 1, size + 1)
     jacobian[1:size, 1:size] .= matrix
     @inbounds for index in 1:size
         jacobian[index, index] -= value
@@ -427,7 +444,8 @@ function _corrected_angular_candidate(
         previous.s, previous.l, previous.m, target, previous.sheet_id,
         angular_sep, lambda, coefficients, previous.matrix_size,
         previous.truncation_order, 53, :parallel_transport,
-        residual, overlap, 1.0, gap, condition, phase, status)
+        residual, overlap, 1.0, gap, condition, phase, status,
+        _angular_analytic_scale(coefficients, previous.analytic_scale))
 end
 
 @inline function _angular_candidate_accepted(
@@ -437,6 +455,7 @@ end
     residual_tol::Float64,
 )
     return all(isfinite, (candidate.lambda, candidate.residual, candidate.previous_overlap)) &&
+        !iszero(candidate.analytic_scale) &&
         candidate.residual <= residual_tol &&
         candidate.previous_overlap >= overlap_min &&
         candidate.eigenvector_condition <= SWSH_DEFAULT_EP_CONDITION_LIMIT &&
@@ -497,6 +516,7 @@ function _advance_angular_segment!(
     step = abs(target - previous.c)
     scale = max(1.0, abs(previous.c), abs(target))
     if depth >= max_depth || step <= min_step * scale
+        stop_unresolved && return nothing
         throw(AngularContinuationError(
             "SWSH angular continuation exhausted its minimum step (or its $max_depth halvings); " *
             "the path may cross an eigenvalue collision or exceptional point.",
@@ -515,6 +535,32 @@ function _advance_angular_segment!(
         states, middle, target;
         overlap_min, overlap_margin_min, residual_tol, min_step, backend,
         depth=depth + 1, max_depth, stop_unresolved)
+end
+
+# Close to an exceptional point, cancellation in the Rayleigh quotient
+# can stall refinement. Use the bordered eigen-equation in that case.
+function _precision_newton(band, value, coefficients, reference, tolerance)
+    N = length(coefficients)
+    matrix = zeros(eltype(band), N, N)
+    for j in 1:N, i in max(1, j - 2):j
+        matrix[i, j] = matrix[j, i] = band[3 + i - j, j]
+    end
+    normalization = dot(reference, coefficients)
+    iszero(normalization) && return value, coefficients, _band_relative_residual(band, value, coefficients)
+    coefficients = coefficients / normalization
+    for _ in 1:24
+        residual = _band_relative_residual(band, value, coefficients)
+        residual <= tolerance && return value, coefficients, residual
+        jacobian = _bordered_jacobian(matrix, value, coefficients, reference)
+        factorization = lu(jacobian; check=false)
+        issuccess(factorization) || break
+        rhs = vcat(value * coefficients - matrix * coefficients, 1 - dot(reference, coefficients))
+        correction = factorization \ rhs
+        all(isfinite, correction) || break
+        coefficients .+= view(correction, 1:N)
+        value += correction[end]
+    end
+    return value, coefficients, _band_relative_residual(band, value, coefficients)
 end
 
 #=
@@ -539,23 +585,34 @@ function _advance_in_precision!(
     value_seed, coefficient_seed = _angular_predictor(states, previous, target)
     band = _spectral_band(target, previous.s, previous.m, previous.matrix_size)
     shift = target^2 - 2previous.m * target
-    lambda, coefficients, residual = _rayleigh_quotient_iteration(
-        band, value_seed + shift, coefficient_seed)
+    tolerance = _tol(T, residual_tol)
+    lambda, coefficients, residual = _rayleigh_quotient_iteration(band, value_seed + shift, coefficient_seed)
+    if residual > tolerance
+        lambda, coefficients, residual = _precision_newton(
+            band, lambda, coefficients, previous.coefficients, tolerance)
+    end
     coefficients = coefficients / norm(coefficients)
     phase, overlap = _phase_align!(coefficients, previous.coefficients)
     condition = _complex_symmetric_eigenvector_condition(coefficients)
-    if overlap >= overlap_min && residual <= _tol(T, residual_tol)
+    analytic_scale = _angular_analytic_scale(coefficients, previous.analytic_scale)
+    # Near coalescence, the two modes can have almost identical Hermitian overlap.
+    # A smaller step keeps the bilinearly normalized overlap near one on the same sheet.
+    bilinear_overlap = iszero(analytic_scale) ? zero(Complex{T}) :
+        transpose(previous.coefficients) * coefficients / (previous.analytic_scale * analytic_scale)
+    same_sheet = abs(bilinear_overlap - 1) <= 1 / 2
+    if overlap >= overlap_min && residual <= tolerance && same_sheet
         state = AngularEigenpair(
             previous.s, previous.l, previous.m, target, previous.sheet_id,
             lambda - shift, lambda, coefficients, previous.matrix_size,
             previous.truncation_order, precision(T), :parallel_transport,
-            residual, overlap, T(NaN), T(NaN), condition, phase, :precision_tracked)
+            residual, overlap, T(NaN), T(NaN), condition, phase, :precision_tracked, analytic_scale)
         push!(states, state)
         return state
     end
     step = abs(target - previous.c)
     scale = max(one(T), abs(previous.c), abs(target))
-    if depth >= max_depth || step <= min_step * scale
+    midpoint = previous.c + (target - previous.c) / 2
+    if depth >= max_depth || step <= min_step * scale || midpoint == previous.c || midpoint == target
         throw(AngularContinuationError(
             "SWSH angular continuation in $(_precision_name(T)) exhausted its minimum step " *
             "(or its $max_depth halvings); " *
@@ -563,7 +620,6 @@ function _advance_in_precision!(
             ComplexF64(previous.c), ComplexF64(target), Float64(overlap), NaN,
             Float64(residual), NaN, Float64(condition)))
     end
-    midpoint = previous.c + (target - previous.c) / 2
     middle = _advance_in_precision!(states, previous, midpoint;
         overlap_min, residual_tol, min_step, depth=depth + 1, max_depth)
     return _advance_in_precision!(states, middle, target;
@@ -577,11 +633,11 @@ on its own, then phase-aligned with the previous point so that the states follow
 the same convention as the other backends.
 =#
 function _banded_angular_state(
-    previous::AngularEigenpair{Float64},
-    target::ComplexF64,
-)
+    previous::AngularEigenpair{T},
+    target::Complex{T},
+) where {T}
     c = real(target)
-    # Throws if the eigenvector cannot be resolved (see _eigenvector_gap_tol)
+    # Throws if the eigenvector cannot be resolved at the working precision.
     lambda, coefficients, gap = _real_lambda_eigenpair_at_size(
         c, previous.s, previous.l, previous.m, previous.matrix_size)
     phase, overlap = _phase_align!(coefficients, previous.coefficients)
@@ -592,10 +648,32 @@ function _banded_angular_state(
     # The mode is picked by index, not by overlap, so there is no overlap margin
     return AngularEigenpair(
         previous.s, previous.l, previous.m, target, previous.sheet_id,
-        ComplexF64(angular_sep), ComplexF64(lambda), coefficients,
-        previous.matrix_size, previous.truncation_order, 53,
-        :parallel_transport, residual, overlap, 1.0, gap, condition,
-        ComplexF64(phase), :banded)
+        Complex{T}(angular_sep), Complex{T}(lambda), coefficients,
+        previous.matrix_size, previous.truncation_order, precision(T),
+        :parallel_transport, residual, overlap, one(T), gap, condition,
+        Complex{T}(phase), :banded, _angular_analytic_scale(coefficients, previous.analytic_scale))
+end
+
+# The index identifies the real mode. Subdivide when the step is too
+# large to determine its orientation reliably from the previous eigenvector.
+function _advance_banded_segment!(states, previous, target, min_step; depth=0)
+    target == previous.c && return previous
+    state = _banded_angular_state(previous, target)
+    if state.previous_overlap >= SWSH_DEFAULT_OVERLAP_MIN
+        push!(states, state)
+        return state
+    end
+
+    midpoint = previous.c + (target - previous.c) / 2
+    if depth >= 64 || abs(target - previous.c) <= min_step * max(1, abs(target), abs(previous.c)) ||
+            midpoint == previous.c || midpoint == target
+        throw(AngularContinuationError(
+            "Could not continue the sign of the banded angular eigenpair.",
+            ComplexF64(previous.c), ComplexF64(target), Float64(state.previous_overlap),
+            1.0, Float64(state.residual), Float64(state.spectral_gap), Float64(state.eigenvector_condition)))
+    end
+    middle = _advance_banded_segment!(states, previous, midpoint, min_step; depth=depth + 1)
+    return _advance_banded_segment!(states, middle, target, min_step; depth=depth + 1)
 end
 
 @doc raw"""
@@ -621,8 +699,8 @@ The `backend` argument controls how each step is solved:
 - `:banded`: real paths only. Every point is solved on its own with the banded eigenpair
   solver, which picks the mode by its position among the (real) eigenvalues; for real `c`
   this is the same mode as following it continuously. The matrix size is fixed by
-  `truncation_order` (it is not increased adaptively), and the acceptance tolerances
-  below are not used. A path with any complex point throws an `ArgumentError`.
+  `truncation_order`. The solver subdivides steps where the sign is ambiguous,
+  down to `min_step`. A path with any complex point throws an `ArgumentError`.
 A backend may also be given as a string; names are case-insensitive.
 
 The other keyword arguments are:
@@ -640,8 +718,9 @@ The other keyword arguments are:
 - `precision`: compute in BigFloat at this many bits (the path is converted once); by default the
   path is followed in its own floating-point type (at least Float64).
 
-The path is followed in Float64, and in a wider precision every state is then refined at its own
-`c`, so the acceptance tolerances above apply to the Float64 path.
+Float64 supplies seeds where it resolves the path. In a wider precision the states are refined
+at their own `c`, and the path continues in that precision if Float64 can no longer resolve a step.
+The banded backend selects the eigenpair by index in the working precision.
 
 Return an `AngularPathResult` whose `states` hold an `AngularEigenpair` for `c = 0`, every
 intermediate step, and every point of the path, in order; `last(result.states)` is the mode
@@ -718,66 +797,86 @@ function _track_angular_mode(
             s, l, m, -1, maximum(abs, path))
     end
     matrix_size = _angular_matrix_size(s, l, m, truncation_order)
-    current = _spherical_angular_pair(
-        s, l, m, matrix_size, truncation_order, sheet_id)
-    states = AngularEigenpair{Float64}[current]
-    anchors = [1] # the state at each point of the path
-    # Where the Float64 path stops because it cannot resolve the mode (only in a wider precision,
-    # which takes it over from there): the index of the requested point it was heading for
+    # The banded solver selects by index directly in the working precision.
+    # Otherwise start with a Float64 path and use it to seed the wider solve.
+    S = selected_backend == :banded ? T : Float64
+    current = _spherical_angular_pair(S, s, l, m, matrix_size, truncation_order, sheet_id)
+    seeds = AngularEigenpair{S}[current]
+    anchors = [1]
     resume = 0
-
-    for (k, requested_target) in enumerate(ComplexF64.(path))
-        k == 1 && continue
-        segment = requested_target - current.c
-        subdivisions = max(1, ceil(Int, abs(segment) / Float64(max_step)))
+    for k in 2:length(path)
+        requested_target = Complex{S}(path[k])
+        if S !== T && requested_target == current.c && path[k] != path[k-1]
+            resume = k
+            break
+        end
+        previous_count = length(seeds)
+        subdivisions = max(1, ceil(Int, abs(requested_target - current.c) / max_step))
         for step_index in 1:subdivisions
-            target = current.c +
-                (requested_target - current.c) / (subdivisions - step_index + 1)
+            target = step_index == subdivisions ? requested_target :
+                current.c + (requested_target - current.c) / (subdivisions - step_index + 1)
             if selected_backend == :banded
-                # Same steps as the other backends, so their states line up
-                current = _banded_angular_state(current, target)
-                push!(states, current)
+                current = _advance_banded_segment!(seeds, current, target, min_step)
             else
                 advanced = _advance_angular_segment!(
-                    states, current, target;
+                    seeds, current, target;
                     overlap_min=Float64(overlap_min),
                     overlap_margin_min=Float64(overlap_margin_min),
                     residual_tol=Float64(residual_tol),
                     min_step=Float64(min_step), backend=selected_backend,
-                    stop_unresolved=!_seed_is_final(T))
+                    stop_unresolved=S !== T)
                 advanced === nothing && (resume = k; break)
                 current = advanced
             end
         end
         resume > 0 && break
-        push!(anchors, length(states))
+        length(seeds) == previous_count && push!(seeds, _copy_angular_pair(current))
+        push!(anchors, length(seeds))
     end
 
-    states = if _seed_is_final(T)
-        states
+    states = if S === T
+        seeds
     else
-        # Every state is refined, each phase-aligned with the refined state before it, so that the
-        # parallel transport along the path is carried out in T
-        exact = Complex{T}.(getfield.(states, :c))
+        # Each Float64 seed has its own entry, including repeated waypoints.
+        exact = Complex{T}.(getfield.(seeds, :c))
         exact[anchors] .= path[1:length(anchors)]
-        refined = AngularEigenpair{T}[_refine_angular_pair(first(states), first(exact), nothing)]
-        for k in 2:length(states)
-            push!(refined, _refine_angular_pair(states[k], exact[k], last(refined).coefficients))
+        refined = AngularEigenpair{T}[
+            _spherical_angular_pair(T, s, l, m, matrix_size, truncation_order, sheet_id)]
+        for k in 2:length(seeds)
+            previous = last(refined)
+            seed = seeds[k]
+            # Near an exceptional point the rounded geometry can identify the
+            # wrong sheet even if its Float64 residual is small.
+            state = seed.eigenvector_condition <= sqrt(SWSH_DEFAULT_EP_CONDITION_LIMIT) ?
+                _refine_angular_pair(seed, exact[k], previous, residual_tol) : nothing
+            if state === nothing || iszero(state.analytic_scale)
+                resume = searchsortedfirst(anchors, k)
+                break
+            end
+            push!(refined, state)
         end
-        refine_all || resume > 0 ? refined : refined[end:end]
+        refined
     end
     if resume > 0
         for requested_target in path[resume:end]
             previous = last(states)
-            subdivisions = max(1, ceil(Int, abs(requested_target - previous.c) / max_step))
+            distance = abs(requested_target - previous.c)
+            if iszero(distance)
+                push!(states, _copy_angular_pair(previous))
+                continue
+            end
+            subdivisions = max(1, ceil(Int, distance / max_step))
+            # Permit subdivision of a leg shorter than the Float64 step threshold.
+            leg_min_step = min(min_step, distance / (256 * max(one(T), abs(requested_target), abs(previous.c))))
             for step_index in 1:subdivisions
-                target = previous.c + (requested_target - previous.c) / (subdivisions - step_index + 1)
+                target = step_index == subdivisions ? requested_target :
+                    previous.c + (requested_target - previous.c) / (subdivisions - step_index + 1)
                 previous = _advance_in_precision!(states, previous, target;
-                    overlap_min, residual_tol, min_step)
+                    overlap_min, residual_tol, min_step=leg_min_step)
             end
         end
-        refine_all || (states = states[end:end])
     end
+    refine_all || (states = states[end:end])
 
     # The path is closed when its last point returns to its first (always c = 0) up to a few units
     # of roundoff
@@ -815,6 +914,7 @@ takes the remaining keyword arguments) and return its `AngularEigenpair` at `c`.
 computed in the floating-point type of `c` (at least Float64), or in BigFloat at `precision` bits.
 Results are kept in `cache` (pass `nothing` to bypass it), keyed by everything they depend on:
 the mode, `c`, its type and precision, the truncation, the backend and the keyword arguments.
+Each returned eigenpair has its own coefficient vector.
 
 In `BigFloat` (a `Complex{BigFloat}` `c`, or `precision = bits`) the eigenpair is computed in that
 precision, and it can be used as it is: see "What a caller may rely on" in [`AngularEigenpair`](@ref)
@@ -843,25 +943,25 @@ function continue_angular_mode(
         # Resolved before the cache lookup, so that the key holds the size actually used
         truncation_order === nothing &&
             (truncation_order = _complex_truncation_order(s, l, m, -1, target))
-        key = AngularCacheKey(s, l, m, target, sheet_id, Base.precision(T),
+        key = (s, l, m, T, target, sheet_id, Base.precision(T),
             truncation_order, selected_backend, NamedTuple(kwargs))
         if cache !== nothing
             cached = _angular_cache_get(cache, key)
-            cached === nothing || return cached
+            cached === nothing || return _copy_angular_pair(cached)
         end
         # At most 64 requested points: track_angular_mode subdivides each leg further to max_step,
         # so this bounds only the length of the requested path, not the step
         steps = max(1, min(64,
             ceil(Int, abs(ComplexF64(target)) / SWSH_DEFAULT_MAX_PATH_STEP)))
         path = Complex{T}[
-            target * (index / steps) for index in 0:steps
+            target * (T(index) / steps) for index in 0:steps
         ]
         result = _track_angular_mode(T,
             s, l, m, path;
             sheet_id, truncation_order, backend=selected_backend,
             refine_all=false, kwargs...)
         pair = last(result.states)
-        cache === nothing ? pair : _angular_cache_put!(cache, key, pair)
+        cache === nothing ? pair : _copy_angular_pair(_angular_cache_put!(cache, key, pair))
     end
 end
 
@@ -945,22 +1045,17 @@ end
 #=
 Refine a Float64 state at c in the working precision of c: Rayleigh quotient iteration on the band
 λ-matrix from the Float64 eigenpair, phase-aligned with the refined previous state of the path
-(`previous`, the coefficients; `nothing` for the first state, whose phase is that of the seed). The
+(`previous`). The
 diagnostics of the path (overlaps, gap) are those of the Float64 state.
 =#
-function _refine_angular_pair(seed::AngularEigenpair{Float64}, c::Complex{T}, previous) where {T}
+function _refine_angular_pair(seed::AngularEigenpair{Float64}, c::Complex{T}, previous, residual_tol) where {T}
     band = _spectral_band(c, seed.s, seed.m, seed.matrix_size)
     lambda, coefficients, residual = _rayleigh_quotient_iteration(
         band, Complex{T}(seed.lambda), Complex{T}.(seed.coefficients))
-    # The bound stated in the docstring of AngularEigenpair; the iteration normally ends far below it,
-    # at roundoff
-    residual <= _tol(T, SWSH_DEFAULT_RESIDUAL_TOL) || throw(AngularContinuationError(
-        "SWSH eigenpair refinement in $(_precision_name(T)) did not converge at c = $(ComplexF64(c)) " *
-        "(relative residual $(Float64(residual))).",
-        ComplexF64(c), ComplexF64(c), NaN, NaN, Float64(residual), seed.spectral_gap,
-        seed.eigenvector_condition))
+    # A failed refinement falls back to following the exact path from the last accepted state.
+    residual <= _tol(T, residual_tol) || return nothing
     coefficients = coefficients / norm(coefficients)
-    phase, _ = _phase_align!(coefficients, something(previous, Complex{T}.(seed.coefficients)))
+    phase, _ = _phase_align!(coefficients, previous.coefficients)
     angular_sep = lambda - (c^2 - 2seed.m * c)
     condition = _complex_symmetric_eigenvector_condition(coefficients)
     return AngularEigenpair(
@@ -968,7 +1063,7 @@ function _refine_angular_pair(seed::AngularEigenpair{Float64}, c::Complex{T}, pr
         coefficients, seed.matrix_size, seed.truncation_order,
         precision(T), seed.normalization, residual, T(seed.previous_overlap),
         T(seed.overlap_margin), T(seed.spectral_gap), condition, Complex{T}(seed.phase_factor) * phase,
-        seed.status)
+        seed.status, _angular_analytic_scale(coefficients, previous.analytic_scale))
 end
 
 """
@@ -1052,10 +1147,9 @@ end
 
 Build the harmonic from a continued eigenpair (see `continue_angular_mode` and `track_angular_mode`),
 in the floating-point type of the pair. `method` is `"auto"`, `"direct"`, `"jacobi"` or `"chebyshev"`.
-Like every harmonic, it is normalized with its modulus and its phase is fixed by making the overlap
-with the spherical harmonic `l` real and positive, whatever the phase of the pair. With
-`normalization=:analytic` it is instead normalized so that ∫S² dΩ = 1, the analytic continuation of
-real `c`; see `spin_weighted_spheroidal_harmonic(s, l, m, c)`.
+By default it uses the modulus normalization and the spherical overlap to fix the phase.
+With `normalization=:analytic` the coefficients satisfy the bilinear normalization and carry
+the sign transported along the eigenpair's path. See `spin_weighted_spheroidal_harmonic(s, l, m, c)`.
 """
 function spin_weighted_spheroidal_harmonic(
     pair::AngularEigenpair{T};
@@ -1076,9 +1170,12 @@ function spin_weighted_spheroidal_harmonic(
         l_list = construct_all_l_in_matrix(
             pair.s, pair.m, pair.matrix_size)
         normalization = one(real(eltype(pair.coefficients)))
-        coefficients = _overlap_phase_fixed(pair.coefficients, pair.s, pair.l, pair.m)
-        if analytic
-            coefficients = _analytically_normalized(coefficients, pair.s, pair.l, pair.m)
+        coefficients = if analytic
+            iszero(pair.analytic_scale) && throw(ArgumentError(
+                "Analytic normalization needs an eigenpair with a sign from angular continuation."))
+            pair.coefficients ./ pair.analytic_scale
+        else
+            _overlap_phase_fixed(pair.coefficients, pair.s, pair.l, pair.m)
         end
         if formatted_method == "chebyshev"
             # The eigenpair supplies lambda, and through its coefficients the values at the equator

@@ -122,23 +122,25 @@ function _fold_theta_phi(theta, phi)
     twopi = 2 * oftype(theta, π)
     _theta = mod(theta, twopi)
     _phi = phi
+    orientation = 1
     _theta = _theta < 0 ? _theta + twopi : _theta
     if _theta > oftype(theta, π)
         _theta = twopi - _theta
         _phi += oftype(phi, π)
+        orientation = -1
     end
-    return _theta, _phi
+    return _theta, _phi, orientation
 end
 
 function _nth_derivative_spheroidal_harmonic_chebyshev(chebyshev_S::Fun, m::Int, theta_derivative::Int, phi_derivative::Int, theta, phi)
     theta_derivative < 0 && error("theta_derivative must be non-negative")
     phi_derivative < 0 && error("phi_derivative must be non-negative")
 
-    _theta, _phi = _fold_theta_phi(theta, phi)
+    _theta, _phi, orientation = _fold_theta_phi(theta, phi)
 
     # Note that the derivatives at the two boundary points might be inaccurate
     S_deriv = theta_derivative == 0 ? chebyshev_S(_theta) : differentiate(chebyshev_S, theta_derivative)(_theta)
-    return S_deriv * cis(m * _phi) * (m * 1im)^phi_derivative
+    return orientation^theta_derivative * S_deriv * cis(m * _phi) * (m * 1im)^phi_derivative
 end
 
 function _jacobi_polynomial_recurrence(n::Int, α::Int, β::Int, x::Real)
@@ -298,12 +300,13 @@ function _nth_derivative_spherical_harmonic_jacobi(s::Int, l::Int, m::Int, theta
     phi_derivative < 0 && error("phi_derivative must be non-negative")
 
     # Fold theta into [0, π] using the symmetry (theta, phi) -> (2π - theta, phi + π) of the harmonics.
-    _theta, _phi = _fold_theta_phi(theta, phi)
+    _theta, _phi, orientation = _fold_theta_phi(theta, phi)
 
+    direction = orientation^theta_derivative
     if m < 0
         reflected = _nth_derivative_spherical_harmonic_jacobi(-s, l, -m, theta_derivative, phi_derivative, _theta, _phi;
             prepared_terms)
-        return (-1)^(s - m) * conj(reflected)
+        return direction * (-1)^(s - m) * conj(reflected)
     end
 
     if theta_derivative == 0
@@ -313,12 +316,12 @@ function _nth_derivative_spherical_harmonic_jacobi(s::Int, l::Int, m::Int, theta
 
     # Near boundaries, use the direct expression to avoid catastrophic cancellation from negative powers.
     if isapprox(_theta, 0.0; atol=1e-3) || isapprox(_theta, π; atol=1e-3)
-        return _nth_derivative_spherical_harmonic_direct_eval(s, l, m, theta_derivative, phi_derivative, _theta, _phi)
+        return direction * _nth_derivative_spherical_harmonic_direct_eval(s, l, m, theta_derivative, phi_derivative, _theta, _phi)
     end
 
     theta_part = _spin_weighted_spherical_harmonic_jacobi_theta_derivative_nonnegative_m(s, l, m, _theta, theta_derivative;
         prepared_terms)
-    return theta_part * cis(m * _phi) * (m * 1im)^phi_derivative
+    return direction * theta_part * cis(m * _phi) * (m * 1im)^phi_derivative
 end
 
 #=
@@ -458,7 +461,7 @@ end
 function _nth_derivative_spherical_harmonic_direct_eval(s::Int, l::Int, m::Int, theta_derivative::Int, phi_derivative::Int, theta, phi;
         prepared=nothing)
     # Outside [0, π] the harmonic is evaluated at the mirrored point, as in the other methods
-    theta, phi = _fold_theta_phi(theta, phi)
+    theta, phi, orientation = _fold_theta_phi(theta, phi)
     ct2 = cos(theta/2)
     st2 = sin(theta/2)
 
@@ -488,7 +491,7 @@ function _nth_derivative_spherical_harmonic_direct_eval(s::Int, l::Int, m::Int, 
     log_amp = log_normalization_const + log(abs(_sum)) + log(abs(swsh_pref))
     sign_total = sign(_sum) * sign(swsh_pref)
     amp = exp(log_amp)
-    return amp * sign_total * cis(m*phi) * (m*1im)^phi_derivative
+    return orientation^theta_derivative * amp * sign_total * cis(m*phi) * (m*1im)^phi_derivative
 
 end
 

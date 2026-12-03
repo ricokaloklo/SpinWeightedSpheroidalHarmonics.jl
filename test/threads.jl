@@ -71,6 +71,29 @@ end
     serial = [continue_angular_mode(-2, 2, 2, c; cache=nothing).lambda for c in cs]
     @test fetch.([Threads.@spawn continue_angular_mode(-2, 2, 2, c).lambda for c in cs]) == serial
 
+    cache = AngularCache()
+    hits = fetch.([Threads.@spawn continue_angular_mode(-2, 2, 2, 1//3; precision=128, cache)
+        for _ in 1:8])
+    @test length(cache.values) == 1
+    @test all(pair -> pair.coefficients == hits[1].coefficients, hits)
+    empty!(hits[1].coefficients)
+    @test all(pair -> !isempty(pair.coefficients), hits[2:end])
+
+    # Concurrent misses, eviction, and clears share the same small cache.
+    cache = AngularCache(max_entries=2)
+    tasks = [Threads.@spawn begin
+        iseven(k) && clear_angular_cache!(cache)
+        pair = continue_angular_mode(-2, 2, 2, cs[k]; cache)
+        value = pair.lambda
+        empty!(pair.coefficients)
+        value
+    end for k in eachindex(cs)]
+    @test fetch.(tasks) == serial
+    @test length(cache.values) <= 2
+    @test length(cache.insertion_order) == length(cache.values)
+    @test all(haskey(cache.values, key) for key in cache.insertion_order)
+    @test !isempty(continue_angular_mode(-2, 2, 2, cs[end]; cache).coefficients)
+
     # one harmonic evaluated by several tasks at once, with the one-pass value and two derivatives
     for S in (spin_weighted_spheroidal_harmonic(-2, 6, 1, 2.5), spin_weighted_spheroidal_harmonic(-2, 6, 1, 2.5 - 1im),
             spin_weighted_spheroidal_harmonic(-2, 4, 1, 1//2; precision=256))

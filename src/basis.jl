@@ -80,17 +80,18 @@ function _basis_block_at_size(::Type{T}, c::T, s::Int, m::Int, first::Int, last:
                 pending[k] = :eigenvalue
                 T(values[position]), vector, zero(T) # refused when it is asked for
             end
-        elseif identified || gap >= 10eps(Float64)
-            # Unidentified in Float64 (but with distinct eigenvalues), as _adaptive_real_eigenpair does
-            value, vector, gap = try
-                _refined_real_eigenpair(working_band, index, values[position], vector, gap, identified,
-                    s, _basis_lmin(s, m) + index - 1, m, c)
-            catch
-                T(values[position]), T.(vector), zero(T) # unresolvable in T too: refused when asked for
-            end
-            _coefficient_tail(vector) <= _coefficient_tail_tol(T) || return nothing
         else
-            value = T(values[position])
+            # Even an indistinguishable Float64 seed can supply a bracket for the
+            # sorted eigenvalue in the working precision.
+            value, refined_vector, gap = _refined_real_eigenpair(
+                working_band, index, values[position], vector, gap, identified,
+                s, _basis_lmin(s, m) + index - 1, m, c; check_gap=false)
+            if refined_vector === nothing
+                pending[k] = :eigenvalue
+            else
+                vector = refined_vector
+                _coefficient_tail(vector) <= _coefficient_tail_tol(T) || return nothing
+            end
         end
         lambdas[k] = T(value)
         coefficients[k] = Complex{T}.(vector)
@@ -181,8 +182,9 @@ neighbour both are accurate only to about eps times the norm of the matrix over 
 Jacobi recurrence (the default method), and the spherical harmonics of the expansion are built once
 and shared by all of them.
 
-Asking for an `l` above `lmax` extends the basis (to at least half as many modes again), with one
-more decomposition for the new modes only; the modes already prepared are kept. A basis may be used
+`lmax` is the initial maximum degree. Asking for an `l` beyond the current maximum extends the
+basis by at least half as many modes again, with one more decomposition. Previously prepared
+modes are kept. A basis may be used
 by several tasks at once.
 
 The computation is in the floating-point type of `c` (at least Float64), or in `BigFloat` at
@@ -226,7 +228,9 @@ function _basis_mode(basis::SpinWeightedSpheroidalBasis{T}, l::Int) where {T}
             basis.lambdas[index], basis.coefficients[index] =
                 _refine_basis_mode(task, basis.lambdas[index], basis.coefficients[index], index)
         elseif task === :eigenvalue
-            basis.lambdas[index] = Teukolsky_lambda_const(basis.c, s, l, m)
+            basis.lambdas[index] = _with_precision(T, basis.precision) do
+                Teukolsky_lambda_const(basis.c, s, l, m)
+            end
         end
         basis.pending[index] = nothing
         basis.lambdas[index], basis.coefficients[index], basis.gaps[index]
@@ -251,21 +255,23 @@ as `spin_weighted_spheroidal_harmonic(s, l, m, c)` builds.
 """
 function spin_weighted_spheroidal_harmonic(basis::SpinWeightedSpheroidalBasis{T}, l::Int) where {T}
     lambda, coefficients, gap = _basis_mode(basis, l)
-    s, m, c = basis.s, basis.m, basis.c
-    gap >= _eigenvector_gap_tol(T) || error(_unresolvable_eigenvector_message(s, l, m, c, Float64(gap)))
-    N = length(coefficients)
-    keep = [abs(b) >= _spherical_coefficient_tol(T) for b in coefficients]
-    spherical_harmonics_l = lock(basis.lock) do
-        spherical = basis.spherical
-        length(spherical) < N && append!(spherical, fill(nothing, N - length(spherical)))
-        lmin = _basis_lmin(s, m)
-        for n in 1:N
-            keep[n] && spherical[n] === nothing && (spherical[n] = spin_weighted_spherical_harmonic(
-                s, lmin + n - 1, m; method="jacobi", precision=_precision_keyword(basis.precision)))
+    return _with_precision(T, basis.precision) do
+        s, m, c = basis.s, basis.m, basis.c
+        gap >= _eigenvector_gap_tol(T) || error(_unresolvable_eigenvector_message(s, l, m, c, Float64(gap)))
+        N = length(coefficients)
+        keep = [abs(b) >= _spherical_coefficient_tol(T) for b in coefficients]
+        spherical_harmonics_l = lock(basis.lock) do
+            spherical = basis.spherical
+            length(spherical) < N && append!(spherical, fill(nothing, N - length(spherical)))
+            lmin = _basis_lmin(s, m)
+            for n in 1:N
+                keep[n] && spherical[n] === nothing && (spherical[n] = spin_weighted_spherical_harmonic(
+                    s, lmin + n - 1, m; method="jacobi", precision=_precision_keyword(basis.precision)))
+            end
+            Union{SpinWeightedSphericalHarmonicFunction, Nothing}[keep[n] ? spherical[n] : nothing for n in 1:N]
         end
-        Union{SpinWeightedSphericalHarmonicFunction, Nothing}[keep[n] ? spherical[n] : nothing for n in 1:N]
+        params = SpectralDecompositionInputParams(s, l, m, c, N)
+        return SpinWeightedSpheroidalHarmonicFunction{T}(params, coefficients, spherical_harmonics_l, 1, lambda,
+            :spectral, nothing, nothing, basis.precision)
     end
-    params = SpectralDecompositionInputParams(s, l, m, c, N)
-    return SpinWeightedSpheroidalHarmonicFunction{T}(params, coefficients, spherical_harmonics_l, 1, lambda,
-        :spectral, nothing, nothing, basis.precision)
 end
